@@ -390,3 +390,30 @@ def test_paging_hint_is_consistent_for_body_and_query_paging():
     data = [{"id": str(i)} for i in range(60)]
     out = json.loads(generated_shape.shape(op, {"body": {}}, data))
     assert "no paging parameter" not in json.dumps(out) and "page=2" in out["paging"]
+
+
+# ---- a 200 that is not JSON: unknown for a change, unchanged for a read ----
+
+class _RawClient:
+    async def request(self, method, path, **kw):
+        return {"raw_response": "<html>ok</html>"}
+
+
+def _tool(name, client):
+    return G._build_fn(BY[name], lambda: client, lambda n: True)
+
+
+@pytest.mark.asyncio
+async def test_write_tool_non_json_200_is_unknown_and_not_retryable(monkeypatch):
+    for client in (_client(), _RawClient()):
+        _serve(monkeypatch, (200, b"<html>ok</html>"))
+        out = json.loads(await _tool("addigy_clear_device_passcode", client)())
+        assert out["error"]["code"] == "upstream_error" and out["error"]["retryable"] is False
+        assert "may already have been carried out" in out["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_tool_non_json_200_is_unchanged(monkeypatch):
+    _serve(monkeypatch, (200, b"<html>ok</html>"))
+    out = json.loads(await _tool("addigy_who_am_i", _client())())
+    assert "error" not in out and "raw_response" in json.dumps(out)
