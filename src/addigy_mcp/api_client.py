@@ -109,6 +109,8 @@ class AddigyError(Exception):
 
     def to_envelope(self) -> str:
         code, _ = _classify(self.status_code)
+        if self.write and self.refused is False:
+            code = "upstream_error"  # outcome unknown: not a bad-input error
         return error_envelope(code, self.message, self.retryable)
 
 

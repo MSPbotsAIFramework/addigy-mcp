@@ -104,7 +104,7 @@ def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     apps.register(mcp, client_factory)
 
     # Spec-generated tools: all switched off unless the request carries the explicit-tools header.
-    from .tools import generated, generated_shape
+    from .tools import generated, generated_shape, guard as _guard
 
     generated.register(
         mcp,
@@ -113,6 +113,7 @@ def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
         existing=("addigy_query_devices", "addigy_get_alerts", "addigy_query_policies",
                   "addigy_query_installed_apps_agent", "addigy_query_installed_apps_mdm"),
         shape=generated_shape.shape,
+        guard=_guard.guard,
     )
 
     return mcp

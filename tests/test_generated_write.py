@@ -13,13 +13,14 @@ from addigy_mcp.__main__ import _build_http_app
 from addigy_mcp.api_client import AddigyClient, AddigyError
 from addigy_mcp.config import Settings
 from addigy_mcp.server import create_mcp_server
-from addigy_mcp.tools import explicit, generated as G, generated_shape
+from addigy_mcp.tools import explicit, generated as G, generated_shape, guard as _guard
 from addigy_mcp.tools.generated_ops import OPS
 
 BASE = "https://api.addigy.test/api/v2"
 OLD = {"addigy_get_alerts", "addigy_query_devices", "addigy_query_installed_apps_agent",
        "addigy_query_installed_apps_mdm", "addigy_query_policies"}
 BY = {o["name"]: o for o in OPS}
+DELETES = sum(o["method"] == "DELETE" for o in OPS)
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +54,8 @@ def _client():
 # ---- registration: off by default, reads only ----
 
 def test_served_is_read_only():
-    assert G.SERVED == ("read",)
+    assert G.SERVED == ("read", "restricted_read", "write", "high_risk")
+    assert not G.NEVER_SERVED
 
 
 @pytest.fixture
@@ -74,24 +76,23 @@ def test_default_list_is_the_old_tools_only(rpc):
     assert names == OLD
 
 
-def test_header_lists_only_reads_with_the_grant_mark(rpc):
+def test_header_lists_every_class_with_the_grant_mark(rpc):
     tools = rpc("tools/list", open_=True)["result"]["tools"]
     new = [t for t in tools if t["name"] not in OLD]
     assert {t["name"] for t in tools} >= OLD
-    reads = {o["name"] for o in OPS if o["cls"] == "read"}
-    assert {t["name"] for t in new} == reads and len(reads) > 100
+    assert {t["name"] for t in new} == {o["name"] for o in OPS} and len(OPS) > 400
+    assert not any("confirm" in json.dumps(t["inputSchema"]) for t in new)
     assert all(t["_meta"]["requiresExplicitGrant"] is True for t in new)
     assert all("[not yet tested with a live account]" in t["description"] for t in new)
 
 
-def test_gated_tool_is_unknown_without_header_and_withheld_classes_never_exist(rpc):
-    read = next(o for o in OPS if o["cls"] == "read" and not [p for p in o["params"] if p["req"]] and not o["body"])
-    out = rpc("tools/call", {"name": read["name"], "arguments": {}})["result"]
-    assert out["isError"] and "Unknown tool" in out["content"][0]["text"]
-    for cls in ("write", "high_risk", "restricted_read"):
-        name = next(o["name"] for o in OPS if o["cls"] == cls)
-        out = rpc("tools/call", {"name": name, "arguments": {}}, open_=True)["result"]
-        assert out["isError"]  # not registered, even when the header is sent
+def test_gated_tool_is_unknown_without_header_for_every_class(rpc):
+    for cls in ("read", "restricted_read", "write", "high_risk"):
+        op = next(o for o in OPS if o["cls"] == cls)
+        out = rpc("tools/call", {"name": op["name"], "arguments": {p["py"]: "x" for p in op["params"] if p["req"]}})["result"]
+        assert out["isError"] and "Unknown tool" in out["content"][0]["text"]
+    listed = {t["name"] for t in rpc("tools/list")["result"]["tools"]}
+    assert listed == OLD
 
 
 def test_old_tools_are_unchanged():
@@ -106,8 +107,8 @@ def test_old_tools_are_unchanged():
 
 def test_class_counts():
     cls = {c: sum(o["cls"] == c for o in OPS) for c in ("read", "restricted_read", "write", "high_risk")}
-    assert sum(cls.values()) == len(OPS) == 397
-    assert sum(o["method"] == "DELETE" for o in OPS) == 56
+    assert sum(cls.values()) == len(OPS) == 404
+    assert sum(o["method"] == "DELETE" for o in OPS) == DELETES
     # a changing tool is never classed as a read, a GET that changes state is a change
     assert BY["addigy_test_mdm_device_push_notification"]["cls"] == "high_risk"
     assert all(o["method"] != "DELETE" or o["cls"] == "high_risk" for o in OPS)
@@ -230,7 +231,7 @@ def _app():
 
     app = FastMCP("t")
     G.register(app, _client, check_grant=lambda n: True, served=("read", "restricted_read", "write", "high_risk"),
-               shape=generated_shape.shape)
+               shape=generated_shape.shape, guard=_guard.guard)
     return app
 
 
@@ -243,23 +244,16 @@ async def _call(name, args):
 @pytest.mark.asyncio
 async def test_failed_change_tool_says_check_first_and_is_not_retryable(monkeypatch):
     seen = _serve(monkeypatch, (500, b""))
-    out = await _call("addigy_create_policy", {"organization_id": "o1", "body": {"name": "p"}, "confirm": True})
+    out = await _call("addigy_create_policy", {"organization_id": "o1", "body": {"name": "p"}})
     assert len(seen) == 1
     err = out["error"]
-    assert err["retryable"] is False and "Verify" in err["message"]
-
-
-@pytest.mark.asyncio
-async def test_change_tool_without_confirm_sends_nothing(monkeypatch):
-    seen = _serve(monkeypatch, (200, b"{}"))
-    out = await _call("addigy_create_policy", {"organization_id": "o1", "body": {"name": "p"}})
-    assert out["error"]["code"] == "invalid_argument" and not seen
+    assert err["retryable"] is False and "may already have been carried out" in err["message"]
 
 
 @pytest.mark.asyncio
 async def test_429_on_change_tool_is_retryable_and_says_not_carried_out(monkeypatch):
     _serve(monkeypatch, (429, b""))
-    out = await _call("addigy_create_policy", {"organization_id": "o1", "body": {}, "confirm": True})
+    out = await _call("addigy_create_policy", {"organization_id": "o1", "body": {}})
     assert out["error"]["retryable"] is True and "Not carried out" in out["error"]["message"]
 
 
@@ -299,3 +293,100 @@ def test_full_page_hints_next_page_and_skip_style():
     sk = BY["addigy_get_sentinelone_threats"]
     out = json.loads(generated_shape.shape(sk, {"limit": 20, "skip": 40}, {"data": [{"id": "1"}]}))
     assert "skip=60" in out["paging"]
+
+
+# ---- tools that return a secret in plain text ----
+
+def test_secret_tools_are_flagged_gated_and_classed():
+    assert len(G.SECRET_TOOLS) == 13
+    for n in G.SECRET_TOOLS:
+        assert BY[n]["cls"] in ("restricted_read", "high_risk"), n
+        assert G._summary(BY[n]).startswith("Returns a password / secret in plain text."), n
+    others = [o for o in OPS if o["name"] not in G.SECRET_TOOLS]
+    assert not any(G._summary(o).startswith("Returns a password") for o in others)
+
+
+@pytest.mark.asyncio
+async def test_secret_shows_only_in_the_secret_tool(monkeypatch):
+    payload = {"id": "1", "token": "tok-123", "password": "pw-456"}
+    _serve(monkeypatch, (200, json.dumps([payload]).encode()))
+    out = await _call("addigy_get_scim_credentials", {"organization_id": "o1", "external_id": "e"})
+    assert "tok-123" in json.dumps(out)
+    for name in ("addigy_get_variable_usage", "addigy_update_scim_integration", "addigy_get_migration_job_status"):
+        _serve(monkeypatch, (200, json.dumps(payload).encode()))
+        args = {p["py"]: "x" for p in BY[name]["params"] if p["req"]}
+        if BY[name]["body"] and BY[name]["body"]["req"]:
+            args["body"] = {"k": "v"}
+        res = json.dumps(await _call(name, args))
+        assert "tok-123" not in res and "pw-456" not in res
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_error_does_not_carry_the_secret(monkeypatch):
+    _serve(monkeypatch, (500, b'{"token":"tok-123"}'))
+    out = await _call("addigy_rotate_scim_token", {"organization_id": "o1", "external_id": "e"})
+    assert "tok-123" not in json.dumps(out) and out["error"]["retryable"] is False
+
+
+# ---- filters on withheld fields, raw bodies, paged secrets ----
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"sort_field": "text"}, {"query": {"filters": [{"audit_field": "password", "operation": "contains", "value": "a"}]}},
+                                  {"queries": [{"query": "password:abc*"}]}, {"fields": ["client_secret"]}])
+async def test_withheld_field_cannot_drive_filter_or_sort(monkeypatch, body):
+    seen = _serve(monkeypatch, (200, b"[]"))
+    op = next(o for o in OPS if o["cls"] in ("read", "restricted_read") and o["body"] and o["method"] == "POST"
+              and o["name"] not in G.SECRET_TOOLS and not [p for p in o["params"] if p["req"]])
+    out = await _call(op["name"], {"body": body})
+    assert out["error"]["code"] == "invalid_argument" and not seen
+
+
+@pytest.mark.asyncio
+async def test_raw_non_json_answer_with_secret_is_not_returned(monkeypatch):
+    _serve(monkeypatch, (200, b"<key>Password</key><string>HUNTER2</string>", {"content-type": "application/x-apple-aspen-config"}))
+    op = next(o for o in OPS if o["cls"] == "restricted_read" and o["method"] == "GET" and o["name"] not in G.SECRET_TOOLS
+              and not [p for p in o["params"] if p["req"]] and not o["body"])
+    assert "HUNTER2" not in json.dumps(await _call(op["name"], {}))
+
+
+@pytest.mark.asyncio
+async def test_paged_secret_tool_keeps_the_secret(monkeypatch):
+    _serve(monkeypatch, (200, json.dumps([{"id": "1", "token": "tok-123"}]).encode()))
+    out = await _call("addigy_get_migration_tokens", {"organization_id": "o1", "body": {"page": 1, "per_page": 10}})
+    assert "tok-123" in json.dumps(out)
+
+
+def test_change_tools_say_what_they_do_and_if_undoable():
+    for o in OPS:
+        if o["cls"] in ("write", "high_risk"):
+            assert G.EFFECTS.get(o["name"]), o["name"]
+    assert "cannot be undone" in G.EFFECTS["addigy_delete_script"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,blocked", [
+    ({"sort": [{"by": "token"}]}, True), ({"sort": {"prop": "password"}}, True), ({"filters": {"and": [{"field": "api key"}]}}, True),
+    ({"sort_field": "Pass-Word"}, True), ({"queries": [{"query": "name='x' AND password='y'"}]}, True),
+    ({"prompt_text": "password:abc"}, True),
+    ({"queries": [{"query": "name = 'secret-server'"}]}, False), ({"query": "tokenizer"}, False),
+    ({"search_term": "Passwords.app"}, False), ({"sort_field": "name"}, False), ({"page": 1, "per_page": 10}, False),
+])
+async def test_guard_blocks_references_not_harmless_words(body, blocked):
+    from addigy_mcp.tools import guard as g
+    op = {"cls": "read", "name": "x", "params": [], "body": {}}
+    denied = await g.guard(op, {"body": body}, None)
+    assert (denied is not None) is blocked
+
+
+@pytest.mark.asyncio
+async def test_name_params_with_secret_words_are_allowed(monkeypatch):
+    from addigy_mcp.tools import guard as g
+    op = {"cls": "read", "name": "x", "params": [{"py": "variable_key", "wire": "variable_key"}, {"py": "app_name", "wire": "app_name"}], "body": None}
+    assert await g.guard(op, {"variable_key": "db_password", "app_name": "1Password"}, None) is None
+
+
+def test_paging_hint_is_consistent_for_body_and_query_paging():
+    op = BY["addigy_get_devices_for_organization"]
+    data = [{"id": str(i)} for i in range(60)]
+    out = json.loads(generated_shape.shape(op, {"body": {}}, data))
+    assert "no paging parameter" not in json.dumps(out) and "page=2" in out["paging"]
