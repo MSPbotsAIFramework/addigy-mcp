@@ -69,7 +69,7 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all Addigy tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -102,5 +102,18 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     alerts.register(mcp, client_factory)
     policies.register(mcp, client_factory)
     apps.register(mcp, client_factory)
+
+    # Spec-generated tools: all switched off unless the request carries the explicit-tools header.
+    from .tools import generated, generated_shape, guard as _guard
+
+    generated.register(
+        mcp,
+        client_factory,
+        check_grant=check_grant,
+        existing=("addigy_query_devices", "addigy_get_alerts", "addigy_query_policies",
+                  "addigy_query_installed_apps_agent", "addigy_query_installed_apps_mdm"),
+        shape=generated_shape.shape,
+        guard=_guard.guard,
+    )
 
     return mcp
